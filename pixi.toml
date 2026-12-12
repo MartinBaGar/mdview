@@ -1,0 +1,24 @@
+[workspace]
+name = "mdview"
+version = "0.1.0"
+description = "Local-first Mol* molecular dynamics visualization and analysis studio"
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+python = ">=3.11,<3.13"
+numpy = ">=1.26,<3"
+mdanalysis = ">=2.7.0"
+fastapi = ">=0.115.0"
+uvicorn = ">=0.32.0"
+websockets = ">=13.0"
+nodejs = ">=20.0.0"
+pip = "*"
+
+[pypi-dependencies]
+mdview = { path = ".", editable = true }
+
+[tasks]
+build-ui = { cmd = "npm install && npm run build", cwd = "frontend" }
+dev-ui = { cmd = "npm run dev", cwd = "frontend" }
+mdview = "mdview"

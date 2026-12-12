@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>mdview</title>
+    <style>
+      html,
+      body,
+      #app {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #111317;
+        font-family:
+          ui-sans-serif,
+          system-ui,
+          -apple-system,
+          sans-serif;
+      }
+      #md-hud {
+        position: fixed;
+        bottom: 16px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 1000;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 8px 14px;
+        border-radius: 10px;
+        background: rgba(20, 23, 29, 0.88);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        backdrop-filter: blur(10px);
+        color: #e6e9ef;
+        font-size: 12px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+        user-select: none;
+      }
+      #md-hud button {
+        background: #2b6cb0;
+        color: #fff;
+        border: none;
+        border-radius: 6px;
+        padding: 4px 10px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      #md-hud button:hover {
+        background: #3182ce;
+      }
+      #md-scrubber {
+        width: 260px;
+        accent-color: #4299e1;
+        cursor: pointer;
+      }
+      #md-meta {
+        font-variant-numeric: tabular-nums;
+        color: #a0aec0;
+        min-width: 175px;
+        text-align: right;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <div id="md-hud">
+      <button id="md-play-btn" type="button">Play</button>
+      <input id="md-scrubber" type="range" min="0" max="0" value="0" />
+      <span id="md-meta">Frame 0 / 0 · 0.0 ps</span>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

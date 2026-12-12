@@ -1,0 +1,133 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from mdview.daemon import run_daemon
+from mdview.host import launch_chromium_app, runtime_dir
+
+RPC_SUBCOMMANDS = {"frame", "play", "pause", "status", "quit"}
+
+
+def send_rpc(sock_path: Path, method: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    if not sock_path.exists():
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(2.0)
+            client.connect(str(sock_path))
+            req = json.dumps({"method": method, "params": params or {}}) + "\n"
+            client.sendall(req.encode("utf-8"))
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            return json.loads(data.decode("utf-8")) if data else None
+    except OSError:
+        sock_path.unlink(missing_ok=True)
+        return None
+
+
+def wait_for_daemon(sock_path: Path, meta_path: Path, timeout: float = 10.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if meta_path.exists() and send_rpc(sock_path, "ping") is not None:
+            return json.loads(meta_path.read_text(encoding="utf-8"))
+        time.sleep(0.05)
+    raise TimeoutError("Timed out waiting for mdview daemon to start.")
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = list(sys.argv[1:] if argv is None else argv)
+    rdir = runtime_dir()
+    sock_path = rdir / "mdview.sock"
+    meta_path = rdir / "mdview.json"
+
+    # Internal daemon mode
+    if args and args[0] == "--daemon":
+        parser = argparse.ArgumentParser(prog="mdview --daemon")
+        parser.add_argument("--daemon", action="store_true")
+        parser.add_argument("--top", required=True)
+        parser.add_argument("--traj", default=None)
+        parser.add_argument("--select", default="all")
+        ns = parser.parse_args(args)
+        asyncio.run(run_daemon(ns.top, ns.traj, ns.select))
+        return
+
+    # RPC control subcommands (frame, play, pause, status, quit)
+    if args and args[0] in RPC_SUBCOMMANDS:
+        sub = args[0]
+        if sub == "frame":
+            if len(args) < 2:
+                sys.exit("Usage: mdview frame <index>")
+            resp = send_rpc(sock_path, "frame", {"frame_idx": int(args[1])})
+        elif sub == "play":
+            fps = float(args[1]) if len(args) > 1 else 30.0
+            resp = send_rpc(sock_path, "play", {"fps": fps})
+        else:
+            resp = send_rpc(sock_path, sub)
+
+        if resp is None:
+            sys.exit("No active mdview daemon running.")
+        print(json.dumps(resp, indent=2))
+        return
+
+    # Primary viewer launch: `mdview <top> [traj]`
+    parser = argparse.ArgumentParser(
+        prog="mdview",
+        description="Local-first Mol* molecular dynamics visualization studio",
+    )
+    parser.add_argument("top", help="Topology/structure file (.gro, .pdb, .tpr, .psf, .cif)")
+    parser.add_argument("traj", nargs="?", default=None, help="Trajectory file (.xtc, .trr, .dcd)")
+    parser.add_argument("--select", default="all", help="MDAnalysis selection string (default: all)")
+    parser.add_argument(
+        "--gpu",
+        choices=("auto", "discrete", "integrated"),
+        default="auto",
+        help="GPU selection on hybrid PRIME systems",
+    )
+    parser.add_argument("--no-browser", action="store_true", help="Start daemon without opening window")
+    ns = parser.parse_args(args)
+
+    top_abs = str(Path(ns.top).resolve())
+    traj_abs = str(Path(ns.traj).resolve()) if ns.traj else None
+
+    # Reuse running daemon + window if already active
+    if send_rpc(sock_path, "ping") is not None:
+        resp = send_rpc(
+            sock_path,
+            "load",
+            {"top": top_abs, "traj": traj_abs, "selection": ns.select},
+        )
+        if resp and resp.get("ok"):
+            print(f"Loaded into active mdview session: {resp['result']['title']}")
+            return
+
+    cmd = [sys.executable, "-m", "mdview.cli", "--daemon", "--top", top_abs, "--select", ns.select]
+    if traj_abs:
+        cmd.extend(["--traj", traj_abs])
+
+    subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+    meta = wait_for_daemon(sock_path, meta_path)
+    if not ns.no_browser:
+        launch_chromium_app(port=meta["port"], token=meta["token"], gpu=ns.gpu)
+    print(f"mdview running on http://127.0.0.1:{meta['port']} (PID {meta['pid']})")
+
+
+if __name__ == "__main__":
+    main()
