@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from mdview.daemon import run_daemon
-from mdview.host import launch_chromium_app, runtime_dir
+from mdview.host import launch_viewer_window, runtime_dir
 
 RPC_SUBCOMMANDS = {"frame", "play", "pause", "status", "quit"}
 
@@ -37,9 +37,18 @@ def send_rpc(sock_path: Path, method: str, params: dict[str, Any] | None = None)
         return None
 
 
-def wait_for_daemon(sock_path: Path, meta_path: Path, timeout: float = 10.0) -> dict[str, Any]:
+def wait_for_daemon(
+    proc: subprocess.Popen[bytes],
+    sock_path: Path,
+    meta_path: Path,
+    log_path: Path,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            details = log_path.read_text(encoding="utf-8", errors="replace").strip()
+            raise RuntimeError(f"mdview daemon exited early (code {proc.returncode}):\n{details}")
         if meta_path.exists() and send_rpc(sock_path, "ping") is not None:
             return json.loads(meta_path.read_text(encoding="utf-8"))
         time.sleep(0.05)
@@ -51,6 +60,7 @@ def main(argv: list[str] | None = None) -> None:
     rdir = runtime_dir()
     sock_path = rdir / "mdview.sock"
     meta_path = rdir / "mdview.json"
+    log_path = rdir / "mdview-daemon.log"
 
     # Internal daemon mode
     if args and args[0] == "--daemon":
@@ -59,11 +69,12 @@ def main(argv: list[str] | None = None) -> None:
         parser.add_argument("--top", required=True)
         parser.add_argument("--traj", default=None)
         parser.add_argument("--select", default="all")
+        parser.add_argument("--offline", action="store_true")
         ns = parser.parse_args(args)
-        asyncio.run(run_daemon(ns.top, ns.traj, ns.select))
+        asyncio.run(run_daemon(ns.top, ns.traj, ns.select, offline=ns.offline))
         return
 
-    # RPC control subcommands (frame, play, pause, status, quit)
+    # RPC control subcommands
     if args and args[0] in RPC_SUBCOMMANDS:
         sub = args[0]
         if sub == "frame":
@@ -90,10 +101,21 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("traj", nargs="?", default=None, help="Trajectory file (.xtc, .trr, .dcd)")
     parser.add_argument("--select", default="all", help="MDAnalysis selection string (default: all)")
     parser.add_argument(
+        "--browser",
+        choices=("auto", "chromium", "firefox", "tab"),
+        default="auto",
+        help="Browser host mode (default: auto)",
+    )
+    parser.add_argument(
         "--gpu",
         choices=("auto", "discrete", "integrated"),
         default="auto",
         help="GPU selection on hybrid PRIME systems",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Block outbound browser fetches (RCSB/AlphaFold/Zenodo) via CSP",
     )
     parser.add_argument("--no-browser", action="store_true", help="Start daemon without opening window")
     ns = parser.parse_args(args)
@@ -115,17 +137,20 @@ def main(argv: list[str] | None = None) -> None:
     cmd = [sys.executable, "-m", "mdview.cli", "--daemon", "--top", top_abs, "--select", ns.select]
     if traj_abs:
         cmd.extend(["--traj", traj_abs])
+    if ns.offline:
+        cmd.append("--offline")
 
-    subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    with open(log_path, "wb") as log_file:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=log_file,
+            start_new_session=True,
+        )
 
-    meta = wait_for_daemon(sock_path, meta_path)
+    meta = wait_for_daemon(proc, sock_path, meta_path, log_path)
     if not ns.no_browser:
-        launch_chromium_app(port=meta["port"], token=meta["token"], gpu=ns.gpu)
+        launch_viewer_window(port=meta["port"], token=meta["token"], browser=ns.browser, gpu=ns.gpu)
     print(f"mdview running on http://127.0.0.1:{meta['port']} (PID {meta['pid']})")
 
 

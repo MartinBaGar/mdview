@@ -2,7 +2,7 @@ import { PluginStateObject } from "molstar/lib/mol-plugin-state/objects";
 import { StateTransformer } from "molstar/lib/mol-state";
 import { ParamDefinition as PD } from "molstar/lib/mol-util/param-definition";
 import { Task } from "molstar/lib/mol-task";
-import { Model } from "molstar/lib/mol-model/structure";
+import { Model, Trajectory } from "molstar/lib/mol-model/structure";
 import { ModelSymmetry } from "molstar/lib/mol-model-formats/structure/property/symmetry";
 import { SecondaryStructureProvider } from "molstar/lib/mol-model-props/computed/secondary-structure";
 import { IndexPairBonds } from "molstar/lib/mol-model-formats/structure/property/bonds/index-pair";
@@ -19,14 +19,32 @@ export interface FrameBufferSlot {
   boxMatrix?: Float32Array;
 }
 
-/**
- * Out-of-band slot holding the latest zero-copy Float32Array views.
- * Avoids deep equality checks on multi-megabyte typed arrays in StateTree params.
- */
-let latestFrameSlot: FrameBufferSlot | null = null;
+export type FrameRequestHandler = (
+  frameIdx: number,
+) => Promise<FrameBufferSlot>;
 
-export function setLatestFrameSlot(slot: FrameBufferSlot | null): void {
-  latestFrameSlot = slot;
+const MAX_CACHED_FRAMES = 16;
+const frameCache = new Map<number, FrameBufferSlot>();
+let requestFrameFn: FrameRequestHandler | null = null;
+
+export function setFrameRequestHandler(
+  handler: FrameRequestHandler | null,
+): void {
+  requestFrameFn = handler;
+}
+
+export function clearFrameCache(): void {
+  frameCache.clear();
+}
+
+export function storeFrameSlot(slot: FrameBufferSlot): void {
+  if (frameCache.has(slot.frameIdx)) {
+    frameCache.delete(slot.frameIdx);
+  } else if (frameCache.size >= MAX_CACHED_FRAMES) {
+    const oldestKey = frameCache.keys().next().value;
+    if (oldestKey !== undefined) frameCache.delete(oldestKey);
+  }
+  frameCache.set(slot.frameIdx, slot);
 }
 
 function cellFromBoxMatrix(m: Float32Array): SpacegroupCell | null {
@@ -65,7 +83,10 @@ function cellFromBoxMatrix(m: Float32Array): SpacegroupCell | null {
   );
 }
 
-function applyFrameToModel(baseModel: Model, slot: FrameBufferSlot): Model {
+export function applyFrameToModel(
+  baseModel: Model,
+  slot: FrameBufferSlot,
+): Model {
   const atomCount = baseModel.atomicConformation.x.length;
   if (slot.x.length !== atomCount) {
     console.warn(
@@ -83,7 +104,6 @@ function applyFrameToModel(baseModel: Model, slot: FrameBufferSlot): Model {
   };
 
   // Preserve cached secondary structure and explicit bond topology across frames
-  // so Mol* skips DSSP and covalent bond perception during playback.
   const preservedStatic: Record<string, unknown> = {};
   const ssKey = SecondaryStructureProvider.descriptor.name;
   const bondKey = IndexPairBonds.Provider.descriptor.name;
@@ -117,36 +137,51 @@ function applyFrameToModel(baseModel: Model, slot: FrameBufferSlot): Model {
   return nextModel;
 }
 
+function wrapStreamingTrajectory(
+  baseTraj: Trajectory,
+  frameCount: number,
+): Trajectory {
+  const count = Math.max(1, frameCount);
+  return {
+    ...baseTraj,
+    frameCount: count,
+    getFrameAtIndex(index: number) {
+      const clamped = Math.max(0, Math.min(index, count - 1));
+      const cached = frameCache.get(clamped);
+      if (cached) {
+        return applyFrameToModel(baseTraj.representative, cached);
+      }
+      if (clamped === 0 || !requestFrameFn) {
+        return baseTraj.representative;
+      }
+      const fetchFrame = requestFrameFn;
+      return Task.create(`Load Frame ${clamped + 1}`, async () => {
+        const slot = await fetchFrame(clamped);
+        return applyFrameToModel(baseTraj.representative, slot);
+      });
+    },
+  };
+}
+
 const MdviewTransform = StateTransformer.builderFactory("mdview");
 
-export const UpdateModelCoordinates = MdviewTransform({
-  name: "update-model-coordinates",
-  display: { name: "MD Trajectory Coordinates" },
-  from: PluginStateObject.Molecule.Model,
-  to: PluginStateObject.Molecule.Model,
+export const StreamedTrajectory = MdviewTransform({
+  name: "streamed-trajectory",
+  display: { name: "Streamed Trajectory" },
+  from: PluginStateObject.Molecule.Trajectory,
+  to: PluginStateObject.Molecule.Trajectory,
   params: {
-    seq: PD.Numeric(0),
-    frameIdx: PD.Numeric(0),
-    timePs: PD.Numeric(0),
+    frameCount: PD.Numeric(1),
   },
 })({
   apply({ a, params }) {
-    return Task.create("Update MD Coordinates", async () => {
-      const model = latestFrameSlot
-        ? applyFrameToModel(a.data, latestFrameSlot)
-        : a.data;
-      return new PluginStateObject.Molecule.Model(model, {
+    return Task.create("Initialize Streamed Trajectory", async () => {
+      const traj = wrapStreamingTrajectory(a.data, params.frameCount);
+      return new PluginStateObject.Molecule.Trajectory(traj, {
         label: a.label,
-        description: `Frame ${params.frameIdx} (${params.timePs.toFixed(1)} ps)`,
+        description:
+          params.frameCount > 1 ? `${params.frameCount} frames` : a.description,
       });
-    });
-  },
-  update({ a, b, newParams }) {
-    return Task.create("Update MD Coordinates", async () => {
-      if (!latestFrameSlot) return StateTransformer.UpdateResult.Unchanged;
-      b.data = applyFrameToModel(a.data, latestFrameSlot);
-      b.description = `Frame ${newParams.frameIdx} (${newParams.timePs.toFixed(1)} ps)`;
-      return StateTransformer.UpdateResult.Updated;
     });
   },
 });

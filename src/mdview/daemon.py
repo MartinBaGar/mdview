@@ -153,7 +153,6 @@ class SimulationState:
         else:
             box = np.zeros(9, dtype=np.float32)
 
-        # Pack coordinates in Structure-of-Arrays (SoA) order: x[N], y[N], z[N]
         pos = np.asarray(self.atoms.positions, dtype=np.float32)
         soa = np.ascontiguousarray(pos.T, dtype=np.float32)
 
@@ -209,11 +208,18 @@ class SimulationState:
             self.in_flight.pop(ws, None)
 
 
-def create_app(state: SimulationState, token: str, stop_event: asyncio.Event) -> FastAPI:
+def create_app(
+    state: SimulationState,
+    expected_token: str,
+    port: int,
+    offline: bool,
+    stop_event: asyncio.Event,
+) -> FastAPI:
     app = FastAPI(title="mdview daemon")
+    expected_origin = f"http://127.0.0.1:{port}"
 
     def verify_token(provided: str) -> None:
-        if not secrets.compare_digest(provided, token):
+        if not secrets.compare_digest(provided, expected_token):
             raise HTTPException(status_code=403, detail="Invalid session token")
 
     @app.get("/api/topology")
@@ -234,10 +240,14 @@ def create_app(state: SimulationState, token: str, stop_event: asyncio.Event) ->
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket, token: str = Query(...)) -> None:
-        if not secrets.compare_digest(token, token_ref := token):
+        origin = ws.headers.get("origin")
+        if origin is not None and origin != expected_origin:
             await ws.close(code=1008)
             return
-        verify_token(token_ref)
+        if not secrets.compare_digest(token, expected_token):
+            await ws.close(code=1008)
+            return
+
         await ws.accept()
         state.clients.add(ws)
         state.in_flight[ws] = 0
@@ -277,7 +287,16 @@ def create_app(state: SimulationState, token: str, stop_event: asyncio.Event) ->
 
         @app.get("/")
         async def index() -> FileResponse:
-            return FileResponse(STATIC_DIR / "index.html")
+            resp = FileResponse(STATIC_DIR / "index.html")
+            if offline:
+                resp.headers["Content-Security-Policy"] = (
+                    "default-src 'self'; "
+                    f"connect-src 'self' ws://127.0.0.1:{port}; "
+                    "img-src 'self' data: blob:; "
+                    "style-src 'self' 'unsafe-inline'; "
+                    "script-src 'self';"
+                )
+            return resp
 
     return app
 
@@ -361,7 +380,12 @@ async def playback_loop(state: SimulationState, stop_event: asyncio.Event) -> No
             await asyncio.sleep(0.03)
 
 
-async def run_daemon(top_path: str, traj_path: str | None, selection: str) -> None:
+async def run_daemon(
+    top_path: str,
+    traj_path: str | None,
+    selection: str,
+    offline: bool = False,
+) -> None:
     rdir = runtime_dir()
     sock_path = rdir / "mdview.sock"
     meta_path = rdir / "mdview.json"
@@ -370,15 +394,14 @@ async def run_daemon(top_path: str, traj_path: str | None, selection: str) -> No
     state = SimulationState()
     state.load(top_path, traj_path, selection=selection)
 
-    stop_event = asyncio.Event()
-    app = create_app(state, token, stop_event)
-
-    # Bind ephemeral loopback port
+    # Bind ephemeral loopback port before constructing FastAPI routes
     tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     tcp_sock.bind(("127.0.0.1", 0))
     tcp_sock.listen(128)
     port = tcp_sock.getsockname()[1]
 
+    stop_event = asyncio.Event()
+    app = create_app(state, token, port, offline, stop_event)
     rpc_server = await run_unix_rpc_server(sock_path, state, stop_event)
 
     meta_payload = json.dumps(
