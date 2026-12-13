@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from mdview.host import runtime_dir
+from mdview.sources import StructureSource, open_structure_source
 
 MSG_TYPE_FRAME = 1
 HEADER_STRUCT = struct.Struct("<IId9f")  # msg_type(u32), frame_idx(u32), time_ps(f64), box(9*f32)
@@ -95,10 +96,7 @@ def _universe_to_mmcif(atoms: mda.AtomGroup, title: str) -> str:
 
 class SimulationState:
     def __init__(self) -> None:
-        self.universe: mda.Universe | None = None
-        self.atoms: mda.AtomGroup | None = None
-        self.title: str = "empty"
-        self.selection: str = "all"
+        self.source: StructureSource | None = None
         self.topology_cif: str = ""
         self.current_frame: int = 0
         self.playing: bool = False
@@ -108,78 +106,64 @@ class SimulationState:
         self.in_flight: dict[WebSocket, int] = {}
         self.lock = asyncio.Lock()
 
-    def load(self, top_path: str, traj_path: str | None = None, selection: str = "all") -> dict[str, Any]:
-        top = str(Path(top_path).resolve())
-        if traj_path:
-            traj = str(Path(traj_path).resolve())
-            u = mda.Universe(top, traj)
-            title = f"{Path(top).name} + {Path(traj).name}"
-        else:
-            u = mda.Universe(top)
-            title = Path(top).name
-
-        ag = u.select_atoms(selection) if selection and selection != "all" else u.atoms
-        if len(ag) == 0:
-            raise ValueError(f"Selection '{selection}' matched 0 atoms.")
-
-        u.trajectory[0]
-        self.universe = u
-        self.atoms = ag
-        self.title = title
-        self.selection = selection
+    def load(
+        self,
+        top_path: str,
+        traj_path: str | None = None,
+        selection: str = "all",
+        backend: str = "auto",
+    ) -> dict[str, Any]:
+        src = open_structure_source(top_path, traj_path=traj_path, selection=selection, backend=backend)
+        self.source = src
         self.current_frame = 0
         self.playing = False
         self.cache.clear()
-        self.topology_cif = _universe_to_mmcif(ag, Path(top).stem)
+        self.topology_cif = src.to_mmcif()
         return self.status()
 
     def pack_frame(self, frame_idx: int) -> bytes:
-        if self.universe is None or self.atoms is None:
+        if self.source is None:
             raise RuntimeError("No structure loaded.")
 
-        n_frames = len(self.universe.trajectory)
-        idx = max(0, min(frame_idx, n_frames - 1))
+        idx = max(0, min(frame_idx, self.source.n_frames - 1))
         cached = self.cache.get(idx)
         if cached is not None:
             self.current_frame = idx
             return cached
 
-        ts = self.universe.trajectory[idx]
+        time_ps, box_3x3, pos = self.source.get_frame(idx)
         self.current_frame = idx
-        time_ps = float(getattr(ts, "time", idx * getattr(ts, "dt", 1.0)))
 
-        if ts.triclinic_dimensions is not None:
-            box = np.asarray(ts.triclinic_dimensions, dtype=np.float32).reshape(9)
-        else:
-            box = np.zeros(9, dtype=np.float32)
-
-        pos = np.asarray(self.atoms.positions, dtype=np.float32)
+        box_flat = np.asarray(box_3x3, dtype=np.float32).reshape(9)
         soa = np.ascontiguousarray(pos.T, dtype=np.float32)
 
-        header = HEADER_STRUCT.pack(MSG_TYPE_FRAME, idx, time_ps, *box.tolist())
+        header = HEADER_STRUCT.pack(MSG_TYPE_FRAME, idx, time_ps, *box_flat.tolist())
         payload = header + soa.tobytes()
         self.cache.put(idx, payload)
         return payload
 
     def status(self) -> dict[str, Any]:
-        if self.universe is None or self.atoms is None:
+        if self.source is None:
             return {"loaded": False}
         return {
             "loaded": True,
-            "title": self.title,
-            "n_atoms": len(self.atoms),
-            "n_frames": len(self.universe.trajectory),
+            "title": self.source.title,
+            "n_atoms": self.source.n_atoms,
+            "n_frames": self.source.n_frames,
+            "n_bonds": self.source.n_bonds,
             "current_frame": self.current_frame,
             "playing": self.playing,
             "fps": self.fps,
-            "selection": self.selection,
+            "selection": self.source.selection,
+            "unwrap": self.source.unwrap,
+            "align": self.source.align_selection,
         }
 
     async def broadcast_frame(self, frame_idx: int, force: bool = False) -> None:
-        if self.universe is None:
+        if self.source is None:
             return
         async with self.lock:
-            payload = self.pack_frame(frame_idx)
+            payload = await asyncio.to_thread(self.pack_frame, frame_idx)
 
         stale: list[WebSocket] = []
         for ws in list(self.clients):
@@ -207,7 +191,6 @@ class SimulationState:
             self.clients.discard(ws)
             self.in_flight.pop(ws, None)
 
-
 def create_app(
     state: SimulationState,
     expected_token: str,
@@ -225,15 +208,14 @@ def create_app(
     @app.get("/api/topology")
     async def get_topology(token: str = Query(...)) -> JSONResponse:
         verify_token(token)
-        if state.universe is None or state.atoms is None:
+        if state.source is None:
             raise HTTPException(status_code=404, detail="No topology loaded")
-        dt_ps = float(getattr(state.universe.trajectory, "dt", 1.0))
         return JSONResponse(
             {
-                "n_atoms": len(state.atoms),
-                "n_frames": len(state.universe.trajectory),
-                "dt_ps": dt_ps,
-                "title": state.title,
+                "n_atoms": state.source.n_atoms,
+                "n_frames": state.source.n_frames,
+                "dt_ps": state.source.dt_ps,
+                "title": state.source.title,
                 "cif": state.topology_cif,
             }
         )
@@ -253,8 +235,15 @@ def create_app(
         state.in_flight[ws] = 0
 
         try:
-            if state.universe is not None:
-                await state.broadcast_frame(state.current_frame, force=True)
+            if state.source is not None:
+                await ws.send_bytes(
+                    await asyncio.to_thread(
+                        state.pack_frame,
+                        state.current_frame,
+                    )
+                )
+                state.in_flight[ws] = 1
+
 
             while True:
                 raw = await ws.receive_text()
@@ -316,9 +305,32 @@ async def handle_rpc_command(
             top_path=params["top"],
             traj_path=params.get("traj"),
             selection=params.get("selection", "all"),
+            backend=params.get("backend", "auto"),
         )
         await state.broadcast_json({"type": "reload"})
         return {"ok": True, "result": info}
+    if method == "pbc":
+        if state.source is None:
+            return {"ok": False, "error": "No structure loaded"}
+        mode = str(params.get("mode", "unwrap")).lower()
+        if mode not in ("unwrap", "off"):
+            return {"ok": False, "error": f"Invalid pbc mode: {mode} (use 'unwrap' or 'off')"}
+        async with state.lock:
+            state.source.set_unwrap(mode == "unwrap")
+            state.cache.clear()
+        await state.broadcast_json({"type": "clear_cache"})
+        await state.broadcast_frame(state.current_frame, force=True)
+        return {"ok": True, "result": state.status()}
+    if method == "align":
+        if state.source is None:
+            return {"ok": False, "error": "No structure loaded"}
+        sel = params.get("selection")
+        async with state.lock:
+            state.source.set_align(sel)
+            state.cache.clear()
+        await state.broadcast_json({"type": "clear_cache"})
+        await state.broadcast_frame(state.current_frame, force=True)
+        return {"ok": True, "result": state.status()}
     if method == "frame":
         state.playing = False
         idx = int(params["frame_idx"])
@@ -371,14 +383,18 @@ async def run_unix_rpc_server(
 
 async def playback_loop(state: SimulationState, stop_event: asyncio.Event) -> None:
     while not stop_event.is_set():
-        if state.playing and state.universe is not None and len(state.universe.trajectory) > 1:
-            n_frames = len(state.universe.trajectory)
-            next_idx = (state.current_frame + 1) % n_frames
-            await state.broadcast_frame(next_idx, force=False)
-            await asyncio.sleep(1.0 / max(1.0, state.fps))
-        else:
-            await asyncio.sleep(0.03)
-
+        try:
+            if state.playing and state.source is not None and state.source.n_frames > 1:
+                n_frames = state.source.n_frames
+                next_idx = (state.current_frame + 1) % n_frames
+                await state.broadcast_frame(next_idx, force=False)
+                await asyncio.sleep(1.0 / max(1.0, state.fps))
+            else:
+                await asyncio.sleep(0.03)
+        except Exception as exc:
+            print(f"[mdview] playback error: {exc}", flush=True)
+            state.playing = False
+            await asyncio.sleep(0.1)
 
 async def run_daemon(
     top_path: str,

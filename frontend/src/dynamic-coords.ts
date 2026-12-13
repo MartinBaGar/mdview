@@ -3,12 +3,12 @@ import { StateTransformer } from "molstar/lib/mol-state";
 import { ParamDefinition as PD } from "molstar/lib/mol-util/param-definition";
 import { Task } from "molstar/lib/mol-task";
 import { Model, Trajectory } from "molstar/lib/mol-model/structure";
-import { ModelSymmetry } from "molstar/lib/mol-model-formats/structure/property/symmetry";
-import { SecondaryStructureProvider } from "molstar/lib/mol-model-props/computed/secondary-structure";
-import { IndexPairBonds } from "molstar/lib/mol-model-formats/structure/property/bonds/index-pair";
-import { Spacegroup, SpacegroupCell } from "molstar/lib/mol-math/geometry";
+import {
+  Frame,
+  Time,
+} from "molstar/lib/mol-model/structure/coordinates/coordinates";
+import { SpacegroupCell } from "molstar/lib/mol-math/geometry";
 import { Vec3 } from "molstar/lib/mol-math/linear-algebra";
-import { UUID } from "molstar/lib/mol-util";
 
 export interface FrameBufferSlot {
   frameIdx: number;
@@ -19,12 +19,11 @@ export interface FrameBufferSlot {
   boxMatrix?: Float32Array;
 }
 
-export type FrameRequestHandler = (
-  frameIdx: number,
-) => Promise<FrameBufferSlot>;
+export type FrameRequestHandler = (frameIdx: number) => void;
 
-const MAX_CACHED_FRAMES = 16;
-const frameCache = new Map<number, FrameBufferSlot>();
+const MAX_CACHED_FRAMES = 64;
+const frameCache = new Map<number, Frame>();
+const inflightRequests = new Set<number>();
 let requestFrameFn: FrameRequestHandler | null = null;
 
 export function setFrameRequestHandler(
@@ -35,19 +34,13 @@ export function setFrameRequestHandler(
 
 export function clearFrameCache(): void {
   frameCache.clear();
+  inflightRequests.clear();
 }
 
-export function storeFrameSlot(slot: FrameBufferSlot): void {
-  if (frameCache.has(slot.frameIdx)) {
-    frameCache.delete(slot.frameIdx);
-  } else if (frameCache.size >= MAX_CACHED_FRAMES) {
-    const oldestKey = frameCache.keys().next().value;
-    if (oldestKey !== undefined) frameCache.delete(oldestKey);
-  }
-  frameCache.set(slot.frameIdx, slot);
-}
-
-function cellFromBoxMatrix(m: Float32Array): SpacegroupCell | null {
+export function cellFromBoxMatrix(
+  m?: Float32Array,
+): SpacegroupCell | undefined {
+  if (!m || m.length !== 9) return undefined;
   const ax = m[0],
     ay = m[1],
     az = m[2];
@@ -61,7 +54,7 @@ function cellFromBoxMatrix(m: Float32Array): SpacegroupCell | null {
   const a = Math.hypot(ax, ay, az);
   const b = Math.hypot(bx, by, bz);
   const c = Math.hypot(cx, cy, cz);
-  if (a < 1e-4 || b < 1e-4 || c < 1e-4) return null;
+  if (a < 1e-4 || b < 1e-4 || c < 1e-4) return undefined;
 
   const cosAlpha = Math.min(
     1,
@@ -83,58 +76,30 @@ function cellFromBoxMatrix(m: Float32Array): SpacegroupCell | null {
   );
 }
 
-export function applyFrameToModel(
-  baseModel: Model,
-  slot: FrameBufferSlot,
-): Model {
-  const atomCount = baseModel.atomicConformation.x.length;
-  if (slot.x.length !== atomCount) {
-    console.warn(
-      `[mdview] Coordinate count mismatch: expected ${atomCount}, got ${slot.x.length}`,
-    );
-    return baseModel;
-  }
-
-  const nextConformation = {
-    ...baseModel.atomicConformation,
-    id: UUID.create22(),
+export function toCoordinateFrame(slot: FrameBufferSlot): Frame {
+  const frame: Frame = {
+    elementCount: slot.x.length,
+    time: Time(slot.timePs, "ps"),
     x: slot.x,
     y: slot.y,
     z: slot.z,
+    cell: cellFromBoxMatrix(slot.boxMatrix),
+    xyzOrdering: { isIdentity: true },
   };
 
-  // Preserve cached secondary structure and explicit bond topology across frames
-  const preservedStatic: Record<string, unknown> = {};
-  const ssKey = SecondaryStructureProvider.descriptor.name;
-  const bondKey = IndexPairBonds.Provider.descriptor.name;
-  if (baseModel._staticPropertyData[ssKey] !== undefined) {
-    preservedStatic[ssKey] = baseModel._staticPropertyData[ssKey];
+  inflightRequests.delete(slot.frameIdx);
+  if (frameCache.has(slot.frameIdx)) {
+    frameCache.delete(slot.frameIdx);
+  } else if (frameCache.size >= MAX_CACHED_FRAMES) {
+    const oldestKey = frameCache.keys().next().value;
+    if (oldestKey !== undefined) frameCache.delete(oldestKey);
   }
-  if (baseModel._staticPropertyData[bondKey] !== undefined) {
-    preservedStatic[bondKey] = baseModel._staticPropertyData[bondKey];
-  }
+  frameCache.set(slot.frameIdx, frame);
+  return frame;
+}
 
-  const nextModel: Model = {
-    ...baseModel,
-    modelNum: slot.frameIdx + 1,
-    atomicConformation: nextConformation,
-    _staticPropertyData: preservedStatic,
-    _dynamicPropertyData: {},
-  };
-
-  if (slot.boxMatrix && slot.boxMatrix.length === 9) {
-    const cell = cellFromBoxMatrix(slot.boxMatrix);
-    if (cell) {
-      ModelSymmetry.Provider.set(nextModel, {
-        spacegroup: Spacegroup.create(cell),
-        ncsOperators: undefined,
-        assemblies: [],
-        isNonStandardCrystalFrame: false,
-      });
-    }
-  }
-
-  return nextModel;
+export function getCachedCoordinateFrame(frameIdx: number): Frame | undefined {
+  return frameCache.get(frameIdx);
 }
 
 function wrapStreamingTrajectory(
@@ -145,20 +110,18 @@ function wrapStreamingTrajectory(
   return {
     ...baseTraj,
     frameCount: count,
-    getFrameAtIndex(index: number) {
+    getFrameAtIndex(index: number): Model {
       const clamped = Math.max(0, Math.min(index, count - 1));
-      const cached = frameCache.get(clamped);
-      if (cached) {
-        return applyFrameToModel(baseTraj.representative, cached);
+      if (
+        clamped > 0 &&
+        !frameCache.has(clamped) &&
+        requestFrameFn &&
+        !inflightRequests.has(clamped)
+      ) {
+        inflightRequests.add(clamped);
+        requestFrameFn(clamped);
       }
-      if (clamped === 0 || !requestFrameFn) {
-        return baseTraj.representative;
-      }
-      const fetchFrame = requestFrameFn;
-      return Task.create(`Load Frame ${clamped + 1}`, async () => {
-        const slot = await fetchFrame(clamped);
-        return applyFrameToModel(baseTraj.representative, slot);
-      });
+      return baseTraj.representative;
     },
   };
 }

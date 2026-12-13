@@ -13,8 +13,7 @@ from typing import Any
 from mdview.daemon import run_daemon
 from mdview.host import launch_viewer_window, runtime_dir
 
-RPC_SUBCOMMANDS = {"frame", "play", "pause", "status", "quit"}
-
+RPC_SUBCOMMANDS = {"frame", "play", "pause", "pbc", "align", "status", "quit"}
 
 def send_rpc(sock_path: Path, method: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
     if not sock_path.exists():
@@ -70,6 +69,12 @@ def main(argv: list[str] | None = None) -> None:
         parser.add_argument("--traj", default=None)
         parser.add_argument("--select", default="all")
         parser.add_argument("--offline", action="store_true")
+        parser.add_argument(
+        "--backend",
+        choices=("auto", "mda", "biotite"),
+        default="auto",
+        help="Structure/trajectory I/O backend (default: auto)",
+    )
         ns = parser.parse_args(args)
         asyncio.run(run_daemon(ns.top, ns.traj, ns.select, offline=ns.offline))
         return
@@ -84,6 +89,13 @@ def main(argv: list[str] | None = None) -> None:
         elif sub == "play":
             fps = float(args[1]) if len(args) > 1 else 30.0
             resp = send_rpc(sock_path, "play", {"fps": fps})
+        elif sub == "pbc":
+            mode = args[1] if len(args) > 1 else "unwrap"
+            resp = send_rpc(sock_path, "pbc", {"mode": mode})
+        elif sub == "align":
+            if len(args) < 2:
+                sys.exit('Usage: mdview align "<selection>" | off')
+            resp = send_rpc(sock_path, "align", {"selection": args[1]})
         else:
             resp = send_rpc(sock_path, sub)
 
@@ -116,6 +128,12 @@ def main(argv: list[str] | None = None) -> None:
         "--offline",
         action="store_true",
         help="Block outbound browser fetches (RCSB/AlphaFold/Zenodo) via CSP",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("auto", "mda", "biotite"),
+        default="auto",
+        help="Structure/trajectory I/O backend (default: auto)",
     )
     parser.add_argument("--no-browser", action="store_true", help="Start daemon without opening window")
     ns = parser.parse_args(args)
