@@ -22,6 +22,7 @@ from mdview.sources import StructureSource, open_structure_source
 
 from mdview.protocol import (
     FRAME_HEADER_STRUCT,
+    MSG_TYPE_FRAME,
     ProtocolError,
     validate_fps,
     validate_frame_index,
@@ -228,50 +229,50 @@ def create_app(
                 mtype = msg.get("type")
                 if mtype == "ack":
                     state.in_flight[ws] = max(0, state.in_flight.get(ws, 1) - 1)
-                    elif mtype == "seek":
-                        if state.source is None:
-                            continue
+                elif mtype == "seek":
+                    if state.source is None:
+                        continue
 
-                        try:
-                            frame_idx = validate_frame_index(
-                                msg.get("frame_idx"),
-                                state.source.n_frames,
-                            )
-                        except ProtocolError:
-                            await ws.send_json(
-                                {
-                                    "type": "error",
-                                    "error": "Invalid frame index",
-                                }
-                            )
-                            continue
-                        
-                        state.playing = False
-                        state.in_flight[ws] = 0
-                        await state.broadcast_frame(frame_idx, force=True)
-                        await state.broadcast_json({"type": "state", "playing": False})
-                        
-                    elif mtype == "play":
-                        try:
-                            state.fps = validate_fps(msg.get("fps"), state.fps)
-                        except ProtocolError:
-                            await ws.send_json(
-                                {
-                                    "type": "error",
-                                    "error": "Invalid playback speed",
-                                }
-                            )
-                            continue
-                    
-                        state.playing = True
-                        await state.broadcast_json(
+                    try:
+                        frame_idx = validate_frame_index(
+                            msg.get("frame_idx"),
+                            state.source.n_frames,
+                        )
+                    except ProtocolError:
+                        await ws.send_json(
                             {
-                                "type": "state",
-                                "playing": True,
-                                "fps": state.fps,
+                                "type": "error",
+                                "error": "Invalid frame index",
                             }
                         )
-
+                        continue
+                        
+                    state.playing = False
+                    state.in_flight[ws] = 0
+                    await state.broadcast_frame(frame_idx, force=True)
+                    await state.broadcast_json({"type": "state", "playing": False})
+                    
+                elif mtype == "play":
+                    try:
+                        state.fps = validate_fps(msg.get("fps"), state.fps)
+                    except ProtocolError:
+                        await ws.send_json(
+                            {
+                                "type": "error",
+                                "error": "Invalid playback speed",
+                            }
+                        )
+                        continue
+                    
+                    state.playing = True
+                    await state.broadcast_json(
+                        {
+                            "type": "state",
+                            "playing": True,
+                            "fps": state.fps,
+                        }
+                    )
+                    
                 elif mtype == "pause":
                     state.playing = False
                     await state.broadcast_json({"type": "state", "playing": False})
