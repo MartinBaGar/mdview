@@ -29,6 +29,12 @@ const RECONNECT_DELAY_MS = 1000;
 class MdviewApp {
   private plugin!: PluginUIContext;
 
+  // This is the model produced by Mol*'s default trajectory preset. Native
+  // Mol* animation changes ModelFromTrajectory.modelIndex on this node.
+  private modelNode: StateObjectSelector<PluginStateObject.Molecule.Model> | null =
+    null;
+
+  // This decorator supplies the streamed coordinates to the model hierarchy.
   private coordsDecoratorNode: StateObjectSelector<PluginStateObject.Molecule.Model> | null =
     null;
 
@@ -44,7 +50,6 @@ class MdviewApp {
   private updateInFlight = false;
   private queuedUpdate: { frameIdx: number; frame: Frame } | null = null;
   private uiRequestedFrameIdx: number | null = null;
-  private lastAppliedFrameIdx = -1;
 
   constructor() {
     const params = new URLSearchParams(window.location.search);
@@ -66,8 +71,6 @@ class MdviewApp {
         layout: {
           initial: {
             isExpanded: false,
-            // Keep the Mol* viewport clean, but trajectory controls remain
-            // available through Mol*'s normal controls when enabled by Mol*.
             showControls: false,
             controlsDisplay: "reactive",
           },
@@ -75,10 +78,19 @@ class MdviewApp {
       },
     });
 
+    // This callback is used by the streamed trajectory provider whenever Mol*
+    // asks for a frame that is not already in the browser-side cache. This is
+    // also what allows Mol*'s native trajectory player to request frames.
     setFrameRequestHandler((frameIdx) => {
       const clamped = this.clampFrameIndex(frameIdx);
+
+      if (this.uiRequestedFrameIdx === clamped) return;
+
       this.uiRequestedFrameIdx = clamped;
-      this.sendJson({ type: "seek", frame_idx: clamped });
+      this.sendJson({
+        type: "seek",
+        frame_idx: clamped,
+      });
     });
 
     await this.loadTopology();
@@ -92,16 +104,17 @@ class MdviewApp {
 
   private async loadTopology(): Promise<void> {
     if (this.loadingTopology) return;
+
     this.loadingTopology = true;
     const generation = ++this.topologyGeneration;
 
     try {
       clearFrameCache();
+      this.modelNode = null;
       this.coordsDecoratorNode = null;
       this.queuedUpdate = null;
       this.uiRequestedFrameIdx = null;
       this.updateInFlight = false;
-      this.lastAppliedFrameIdx = -1;
 
       await this.plugin.clear();
 
@@ -129,16 +142,17 @@ class MdviewApp {
         await this.plugin.builders.structure.parseTrajectory(data, "mmcif");
 
       if (this.nFrames <= 1) {
-        await this.plugin.builders.structure.hierarchy.applyPreset(
-          parsedTrajectory,
-          "default",
-        );
+        const preset =
+          await this.plugin.builders.structure.hierarchy.applyPreset(
+            parsedTrajectory,
+            "default",
+          );
+        this.modelNode = preset?.model ?? null;
         return;
       }
 
-      // Give Mol* a trajectory whose frameCount is known immediately. The
-      // actual coordinates are supplied later by ModelWithCoordinates from the
-      // WebSocket stream.
+      // Give Mol* a trajectory with the correct frame count immediately. The
+      // actual coordinates are provided later by ModelWithCoordinates.
       const streamedTrajectory = await this.plugin
         .build()
         .to(parsedTrajectory)
@@ -154,12 +168,14 @@ class MdviewApp {
         throw new Error("Mol* did not create a model for the trajectory");
       }
 
-      // Insert the coordinate decorator between the model and its structure
-      // descendants. Updating this node replaces the coordinates used by all
-      // dependent representations without rebuilding the whole hierarchy.
+      // Keep this node: Mol*'s native trajectory controls update its
+      // ModelFromTrajectory.modelIndex. We update the same node when streamed
+      // coordinates arrive so both state-tree mechanisms stay synchronized.
+      this.modelNode = preset.model;
+
       this.coordsDecoratorNode = await this.plugin
         .build()
-        .to(preset.model)
+        .to(this.modelNode)
         .insert(StateTransforms.Model.ModelWithCoordinates, {
           frameIndex: 0,
           frameCount: this.nFrames,
@@ -211,7 +227,11 @@ class MdviewApp {
       console.warn(
         `[mdview] WebSocket closed: code=${event.code} reason=${event.reason || "none"}`,
       );
-      if (this.ws === ws) this.ws = null;
+
+      if (this.ws === ws) {
+        this.ws = null;
+      }
+
       this.scheduleReconnect();
     };
   }
@@ -227,6 +247,7 @@ class MdviewApp {
 
   private handleJsonMessage(raw: string): void {
     let message: { type?: string };
+
     try {
       message = JSON.parse(raw) as { type?: string };
     } catch (error) {
@@ -244,9 +265,7 @@ class MdviewApp {
         clearFrameCache();
         break;
       case "state":
-        // State is currently controlled by the daemon/Mol* UI. No local action
-        // is required here, but accepting the message keeps the protocol open
-        // for future play/pause indicators.
+        // Playback state is currently controlled by the daemon and Mol* UI.
         break;
     }
   }
@@ -261,7 +280,7 @@ class MdviewApp {
     const messageType = view.getUint32(0, true);
     if (messageType !== MSG_TYPE_FRAME) return;
 
-    const frameIdx = view.getUint32(4, true);
+    const frameIdx = this.clampFrameIndex(view.getUint32(4, true));
     const timePs = view.getFloat64(8, true);
     const boxMatrix = new Float32Array(buf, 16, 9);
 
@@ -287,10 +306,10 @@ class MdviewApp {
 
     if (this.nFrames <= 1) return;
 
+    // During an explicit seek, ignore older playback packets until the
+    // requested frame arrives.
     const requested = this.uiRequestedFrameIdx;
     if (requested !== null && frameIdx !== requested) {
-      // During an explicit seek, do not let an older playback packet overwrite
-      // the requested frame.
       return;
     }
 
@@ -305,17 +324,17 @@ class MdviewApp {
     frameIdx: number,
     frame: Frame,
   ): Promise<void> {
-    const decorator = this.coordsDecoratorNode;
-    if (!decorator) return;
+    if (!this.modelNode || !this.coordsDecoratorNode) return;
 
-    if (frameIdx === this.lastAppliedFrameIdx && !this.updateInFlight) {
-      return;
-    }
+    const clampedFrameIdx = this.clampFrameIndex(frameIdx);
 
     if (this.updateInFlight) {
-      // Keep only the newest frame. This prevents Mol* state updates from
-      // queueing faster than they can be committed.
-      this.queuedUpdate = { frameIdx, frame };
+      // Keep only the newest frame. This prevents a slow state-tree update
+      // from creating a large playback backlog.
+      this.queuedUpdate = {
+        frameIdx: clampedFrameIdx,
+        frame,
+      };
       return;
     }
 
@@ -323,18 +342,28 @@ class MdviewApp {
 
     try {
       const update = this.plugin.build();
+
+      // Native Mol* trajectory animation updates this model index. Updating it
+      // here as well keeps the native animation UI and streamed coordinates in
+      // sync. It also makes the model index visible in Mol*'s state tree.
       update
-        .to(decorator)
+        .to(this.modelNode)
+        .update(StateTransforms.Model.ModelFromTrajectory, () => ({
+          modelIndex: clampedFrameIdx,
+        }));
+
+      // Supply the actual streamed coordinates for the selected frame.
+      update
+        .to(this.coordsDecoratorNode)
         .update(StateTransforms.Model.ModelWithCoordinates, () => ({
-          frameIndex: frameIdx,
+          frameIndex: clampedFrameIdx,
           frameCount: this.nFrames,
           atomicCoordinateFrame: frame,
         }));
 
       await update.commit({ canUndo: false });
-      this.lastAppliedFrameIdx = frameIdx;
     } catch (error) {
-      console.error(`[mdview] Failed to apply frame ${frameIdx}`, error);
+      console.error(`[mdview] Failed to apply frame ${clampedFrameIdx}`, error);
     } finally {
       this.updateInFlight = false;
 
