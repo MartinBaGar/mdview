@@ -211,10 +211,10 @@ def create_app(
                     )
                 else:
                     payload = None
-
+                    
             if payload is not None:
                 await ws.send_bytes(payload)
-                 state.in_flight[ws] = 1
+                state.in_flight[ws] = 1
                  
             while True:
                 raw = await ws.receive_text()
