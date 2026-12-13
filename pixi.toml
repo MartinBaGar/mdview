@@ -19,6 +19,6 @@ pip = "*"
 mdview = { path = ".", editable = true }
 
 [tasks]
-build-ui = { cmd = "npm install && npm run build", cwd = "frontend" }
+build-ui = { cmd = "npm ci && npm run build", cwd = "frontend" }
 dev-ui = { cmd = "npm run dev", cwd = "frontend" }
 mdview = "mdview"

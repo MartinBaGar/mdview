@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import secrets
@@ -10,7 +11,6 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-import MDAnalysis as mda
 import numpy as np
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -51,48 +51,6 @@ class FrameCache:
     def clear(self) -> None:
         self._store.clear()
         self._current_bytes = 0
-
-
-def _universe_to_mmcif(atoms: mda.AtomGroup, title: str) -> str:
-    """Serialize frame-0 coordinates and topology metadata as mmCIF without PDB column limits."""
-    n = len(atoms)
-    positions = np.asarray(atoms.positions, dtype=np.float32)
-
-    if hasattr(atoms, "elements") and len(atoms.elements) == n:
-        elements = [el.strip().upper() or "C" for el in atoms.elements]
-    else:
-        elements = [name.strip()[0].upper() if name.strip() else "C" for name in atoms.names]
-
-    names = [name.strip() or "CA" for name in atoms.names]
-    resnames = [res.strip() or "UNK" for res in atoms.resnames]
-    resids = atoms.resids
-    segids = [seg.strip() or "A" for seg in atoms.segids]
-
-    lines = [
-        f"data_{title.replace(' ', '_')}",
-        "loop_",
-        "_atom_site.group_PDB",
-        "_atom_site.id",
-        "_atom_site.type_symbol",
-        "_atom_site.label_atom_id",
-        "_atom_site.label_comp_id",
-        "_atom_site.label_asym_id",
-        "_atom_site.label_seq_id",
-        "_atom_site.Cartn_x",
-        "_atom_site.Cartn_y",
-        "_atom_site.Cartn_z",
-        "_atom_site.occupancy",
-        "_atom_site.B_iso_or_equiv",
-    ]
-    append = lines.append
-    for i in range(n):
-        x, y, z = positions[i]
-        append(
-            f"ATOM {i + 1} {elements[i]} {names[i]} {resnames[i]} "
-            f"{segids[i]} {int(resids[i])} {x:.3f} {y:.3f} {z:.3f} 1.00 0.00"
-        )
-    return "\n".join(lines) + "\n"
-
 
 class SimulationState:
     def __init__(self) -> None:
@@ -160,9 +118,9 @@ class SimulationState:
         }
 
     async def broadcast_frame(self, frame_idx: int, force: bool = False) -> None:
-        if self.source is None:
-            return
         async with self.lock:
+            if self.source is None:
+                return
             payload = await asyncio.to_thread(self.pack_frame, frame_idx)
 
         stale: list[WebSocket] = []
@@ -190,6 +148,16 @@ class SimulationState:
         for ws in stale:
             self.clients.discard(ws)
             self.in_flight.pop(ws, None)
+            
+    async def close_clients(self) -> None:
+        clients = list(self.clients)
+        self.clients.clear()
+        self.in_flight.clear()
+
+        for ws in clients:
+            with contextlib.suppress(Exception):
+                await ws.close(code=1001, reason="mdview daemon shutting down")
+
 
 def create_app(
     state: SimulationState,
@@ -223,7 +191,7 @@ def create_app(
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket, token: str = Query(...)) -> None:
         origin = ws.headers.get("origin")
-        if origin is not None and origin != expected_origin:
+        if origin != expected_origin:
             await ws.close(code=1008)
             return
         if not secrets.compare_digest(token, expected_token):
@@ -235,16 +203,19 @@ def create_app(
         state.in_flight[ws] = 0
 
         try:
-            if state.source is not None:
-                await ws.send_bytes(
-                    await asyncio.to_thread(
+            async with state.lock:
+                if state.source is not None:
+                    payload = await asyncio.to_thread(
                         state.pack_frame,
                         state.current_frame,
                     )
-                )
-                state.in_flight[ws] = 1
+                else:
+                    payload = None
 
-
+            if payload is not None:
+                await ws.send_bytes(payload)
+                 state.in_flight[ws] = 1
+                 
             while True:
                 raw = await ws.receive_text()
                 msg = json.loads(raw)
@@ -254,7 +225,10 @@ def create_app(
                 elif mtype == "seek":
                     state.playing = False
                     state.in_flight[ws] = 0
-                    await state.broadcast_frame(int(msg.get("frame_idx", 0)), force=True)
+                    await state.broadcast_frame(
+                        int(msg.get("frame_idx", 0)),
+                        force=True,
+                    )
                     await state.broadcast_json({"type": "state", "playing": False})
                 elif mtype == "play":
                     state.fps = float(msg.get("fps", state.fps))
@@ -264,7 +238,9 @@ def create_app(
                     state.playing = False
                     await state.broadcast_json({"type": "state", "playing": False})
         except WebSocketDisconnect:
-            pass
+            return
+        except Exception as exc:
+            print(f"[mdview] websocket error: {exc}", flush=True)
         finally:
             state.clients.discard(ws)
             state.in_flight.pop(ws, None)
@@ -338,7 +314,10 @@ async def handle_rpc_command(
         await state.broadcast_json({"type": "state", "playing": False})
         return {"ok": True, "result": state.status()}
     if method == "play":
-        state.fps = float(params.get("fps", state.fps))
+        fps = float(params.get("fps", state.fps))
+        if not np.isfinite(fps) or fps <= 0.0 or fps > 1000.0:
+            return {"ok": False, "error": "fps must be finite and in the range (0, 1000]"}
+        state.fps = fps
         state.playing = True
         await state.broadcast_json({"type": "state", "playing": True})
         return {"ok": True, "result": state.status()}
@@ -401,6 +380,7 @@ async def run_daemon(
     traj_path: str | None,
     selection: str,
     offline: bool = False,
+    backend: str = "auto",
 ) -> None:
     rdir = runtime_dir()
     sock_path = rdir / "mdview.sock"
@@ -408,8 +388,13 @@ async def run_daemon(
     token = secrets.token_urlsafe(24)
 
     state = SimulationState()
-    state.load(top_path, traj_path, selection=selection)
-
+    state.load(
+        top_path,
+        traj_path,
+        selection=selection,
+        backend=backend,
+    )
+    
     # Bind ephemeral loopback port before constructing FastAPI routes
     tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     tcp_sock.bind(("127.0.0.1", 0))
@@ -443,10 +428,15 @@ async def run_daemon(
     try:
         await stop_event.wait()
     finally:
+        state.playing = False
         uv_server.should_exit = True
         play_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await play_task
+        await state.close_clients()
         rpc_server.close()
         await rpc_server.wait_closed()
         await http_task
+        tcp_sock.close()
         sock_path.unlink(missing_ok=True)
         meta_path.unlink(missing_ok=True)

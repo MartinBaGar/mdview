@@ -15,7 +15,11 @@ from mdview.host import launch_viewer_window, runtime_dir
 
 RPC_SUBCOMMANDS = {"frame", "play", "pause", "pbc", "align", "status", "quit"}
 
-def send_rpc(sock_path: Path, method: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+def send_rpc(
+    sock_path: Path,
+    method: str,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     if not sock_path.exists():
         return None
     try:
@@ -53,6 +57,11 @@ def wait_for_daemon(
         time.sleep(0.05)
     raise TimeoutError("Timed out waiting for mdview daemon to start.")
 
+def remove_stale_runtime_files(sock_path: Path, meta_path: Path) -> None:
+    """Remove runtime metadata only after confirming no daemon is responding."""
+    if send_rpc(sock_path, "ping") is None:
+        sock_path.unlink(missing_ok=True)
+        meta_path.unlink(missing_ok=True)
 
 def main(argv: list[str] | None = None) -> None:
     args = list(sys.argv[1:] if argv is None else argv)
@@ -70,13 +79,21 @@ def main(argv: list[str] | None = None) -> None:
         parser.add_argument("--select", default="all")
         parser.add_argument("--offline", action="store_true")
         parser.add_argument(
-        "--backend",
-        choices=("auto", "mda", "biotite"),
-        default="auto",
-        help="Structure/trajectory I/O backend (default: auto)",
-    )
+            "--backend",
+            choices=("auto", "mda", "biotite"),
+            default="auto",
+            help="Structure/trajectory I/O backend (default: auto)",
+        )
         ns = parser.parse_args(args)
-        asyncio.run(run_daemon(ns.top, ns.traj, ns.select, offline=ns.offline))
+        asyncio.run(
+            run_daemon(
+                ns.top,
+                ns.traj,
+                ns.select,
+                offline=ns.offline,
+                backend=ns.backend,
+            )
+        )
         return
 
     # RPC control subcommands
@@ -146,15 +163,23 @@ def main(argv: list[str] | None = None) -> None:
         resp = send_rpc(
             sock_path,
             "load",
-            {"top": top_abs, "traj": traj_abs, "selection": ns.select},
+            {
+                "top": top_abs,
+                "traj": traj_abs,
+                "selection": ns.select,
+                "backend": ns.backend,
+            },
         )
         if resp and resp.get("ok"):
             print(f"Loaded into active mdview session: {resp['result']['title']}")
             return
 
+    remove_stale_runtime_files(sock_path, meta_path)
+
     cmd = [sys.executable, "-m", "mdview.cli", "--daemon", "--top", top_abs, "--select", ns.select]
     if traj_abs:
         cmd.extend(["--traj", traj_abs])
+    cmd.extend(["--backend", ns.backend])
     if ns.offline:
         cmd.append("--offline")
 
