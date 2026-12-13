@@ -5,3 +5,4 @@ node_modules/
 src/mdview/static/
 src/mdview/__pycache__/
 *egg-info*
+*__pycache__*

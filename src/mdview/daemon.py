@@ -20,7 +20,13 @@ from fastapi.staticfiles import StaticFiles
 from mdview.host import runtime_dir
 from mdview.sources import StructureSource, open_structure_source
 
-MSG_TYPE_FRAME = 1
+from mdview.protocol import (
+    FRAME_HEADER_STRUCT,
+    ProtocolError,
+    validate_fps,
+    validate_frame_index,
+    validate_rpc_request,
+)
 HEADER_STRUCT = struct.Struct("<IId9f")  # msg_type(u32), frame_idx(u32), time_ps(f64), box(9*f32)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -222,18 +228,50 @@ def create_app(
                 mtype = msg.get("type")
                 if mtype == "ack":
                     state.in_flight[ws] = max(0, state.in_flight.get(ws, 1) - 1)
-                elif mtype == "seek":
-                    state.playing = False
-                    state.in_flight[ws] = 0
-                    await state.broadcast_frame(
-                        int(msg.get("frame_idx", 0)),
-                        force=True,
-                    )
-                    await state.broadcast_json({"type": "state", "playing": False})
-                elif mtype == "play":
-                    state.fps = float(msg.get("fps", state.fps))
-                    state.playing = True
-                    await state.broadcast_json({"type": "state", "playing": True})
+                    elif mtype == "seek":
+                        if state.source is None:
+                            continue
+
+                        try:
+                            frame_idx = validate_frame_index(
+                                msg.get("frame_idx"),
+                                state.source.n_frames,
+                            )
+                        except ProtocolError:
+                            await ws.send_json(
+                                {
+                                    "type": "error",
+                                    "error": "Invalid frame index",
+                                }
+                            )
+                            continue
+                        
+                        state.playing = False
+                        state.in_flight[ws] = 0
+                        await state.broadcast_frame(frame_idx, force=True)
+                        await state.broadcast_json({"type": "state", "playing": False})
+                        
+                    elif mtype == "play":
+                        try:
+                            state.fps = validate_fps(msg.get("fps"), state.fps)
+                        except ProtocolError:
+                            await ws.send_json(
+                                {
+                                    "type": "error",
+                                    "error": "Invalid playback speed",
+                                }
+                            )
+                            continue
+                    
+                        state.playing = True
+                        await state.broadcast_json(
+                            {
+                                "type": "state",
+                                "playing": True,
+                                "fps": state.fps,
+                            }
+                        )
+
                 elif mtype == "pause":
                     state.playing = False
                     await state.broadcast_json({"type": "state", "playing": False})
@@ -269,13 +307,17 @@ def create_app(
 async def handle_rpc_command(
     state: SimulationState, cmd: dict[str, Any], stop_event: asyncio.Event
 ) -> dict[str, Any]:
-    method = cmd.get("method")
-    params = cmd.get("params", {})
+    try:
+        method, params = validate_rpc_request(cmd)
+    except ProtocolError as exc:
+        return {"ok": False, "error": str(exc)}
 
     if method == "ping":
         return {"ok": True, "pid": os.getpid()}
+    
     if method == "status":
         return {"ok": True, "result": state.status()}
+    
     if method == "load":
         info = state.load(
             top_path=params["top"],
@@ -285,6 +327,7 @@ async def handle_rpc_command(
         )
         await state.broadcast_json({"type": "reload"})
         return {"ok": True, "result": info}
+    
     if method == "pbc":
         if state.source is None:
             return {"ok": False, "error": "No structure loaded"}
@@ -297,6 +340,7 @@ async def handle_rpc_command(
         await state.broadcast_json({"type": "clear_cache"})
         await state.broadcast_frame(state.current_frame, force=True)
         return {"ok": True, "result": state.status()}
+    
     if method == "align":
         if state.source is None:
             return {"ok": False, "error": "No structure loaded"}
@@ -307,20 +351,38 @@ async def handle_rpc_command(
         await state.broadcast_json({"type": "clear_cache"})
         await state.broadcast_frame(state.current_frame, force=True)
         return {"ok": True, "result": state.status()}
+    
     if method == "frame":
+        if state.source is None:
+            return {"ok": False, "error": "No structure loaded"}
+        
         state.playing = False
-        idx = int(params["frame_idx"])
+        idx = validate_frame_index(
+            params.get("frame_idx"),
+            state.source.n_frames,
+        )
+
         await state.broadcast_frame(idx, force=True)
         await state.broadcast_json({"type": "state", "playing": False})
         return {"ok": True, "result": state.status()}
+
     if method == "play":
-        fps = float(params.get("fps", state.fps))
-        if not np.isfinite(fps) or fps <= 0.0 or fps > 1000.0:
-            return {"ok": False, "error": "fps must be finite and in the range (0, 1000]"}
+        try:
+            fps = validate_fps(params.get("fps"), state.fps)
+        except ProtocolError as exc:
+            return {"ok": False, "error": str(exc)}
+        
         state.fps = fps
         state.playing = True
-        await state.broadcast_json({"type": "state", "playing": True})
+        await state.broadcast_json(
+            {
+                "type": "state",
+                "playing": True,
+            "fps": state.fps,
+            }
+        )
         return {"ok": True, "result": state.status()}
+
     if method == "pause":
         state.playing = False
         await state.broadcast_json({"type": "state", "playing": False})
