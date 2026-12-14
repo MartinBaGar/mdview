@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import asyncio
-import struct
 import unittest
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import numpy as np
 
 from mdview.daemon import FrameCache, SimulationState, handle_rpc_command
-from mdview.protocol import FRAME_HEADER_BYTES, frame_payload_bytes
+from mdview.protocol import (
+    FRAME_HEADER_BYTES,
+    FRAME_HEADER_STRUCT,
+    MSG_TYPE_FRAME,
+    frame_payload_bytes,
+)
 from mdview.sources import StructureSource
 
 
@@ -117,29 +119,48 @@ class SimulationStateTests(unittest.TestCase):
     def test_pack_frame_clamps_and_encodes_soa_payload(self) -> None:
         payload = self.state.pack_frame(999)
 
-        self.assertEqual(len(payload), frame_payload_bytes(self.source.n_atoms))
-        self.assertEqual(len(payload), FRAME_HEADER_BYTES + 3 * 3 * 4)
+        n_atoms = self.source.n_atoms
+
+        # Validate total packet size.
+        self.assertEqual(len(payload), frame_payload_bytes(n_atoms))
+        self.assertEqual(len(payload), FRAME_HEADER_BYTES + n_atoms * 12)
+
+        # Validate frame clamping.
         self.assertEqual(self.state.current_frame, 3)
 
-        header = struct.unpack_from("<IId9f", payload, 0)
-        self.assertEqual(header[0], 1)
-        self.assertEqual(header[1], 3)
-        self.assertAlmostEqual(header[2], 7.5)
+        # Decode and validate the binary header.
+        message_type, frame_idx, time_ps, *box = (
+            FRAME_HEADER_STRUCT.unpack_from(payload)
+        )
 
-        coordinates = np.frombuffer(payload, dtype="<f4", offset=FRAME_HEADER_BYTES)
-        self.assertEqual(coordinates.size, 9)
-        n_atoms = state.source.n_atoms
+        self.assertEqual(message_type, MSG_TYPE_FRAME)
+        self.assertEqual(frame_idx, 3)
+        self.assertAlmostEqual(time_ps, 7.5)
+
+        # Validate the simulation box.
+        np.testing.assert_array_equal(
+            np.asarray(box).reshape(3, 3),
+            np.diag([10.0, 11.0, 12.0]),
+        )
+
+        # Decode the little-endian Float32 coordinate payload.
+        coordinates = np.frombuffer(
+            payload,
+            dtype="<f4",
+            offset=FRAME_HEADER_BYTES,
+        )
+
+        self.assertEqual(coordinates.size, n_atoms * 3)
+
+        # Validate structure-of-arrays (SoA) layout.
         x = coordinates[:n_atoms]
         y = coordinates[n_atoms : 2 * n_atoms]
         z = coordinates[2 * n_atoms : 3 * n_atoms]
 
-        np.testing.assert_array_equal(x, [3.0, 6.0])
-        np.testing.assert_array_equal(y, [4.0, 7.0])
-        np.testing.assert_array_equal(z, [5.0, 8.0])
-
-        self.assertTrue(np.array_equal(coordinates[3:6], [6.0, 7.0, 8.0]))
-        self.assertTrue(np.array_equal(coordinates[6:9], [9.0, 10.0, 11.0]))
-
+        np.testing.assert_array_equal(x, [3.0, 6.0, 9.0])
+        np.testing.assert_array_equal(y, [4.0, 7.0, 10.0])
+        np.testing.assert_array_equal(z, [5.0, 8.0, 11.0])
+        
     def test_pack_frame_uses_cache(self) -> None:
         first = self.state.pack_frame(1)
         second = self.state.pack_frame(1)
