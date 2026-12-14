@@ -6,7 +6,6 @@ import json
 import os
 import secrets
 import socket
-import struct
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -28,7 +27,6 @@ from mdview.protocol import (
     validate_frame_index,
     validate_rpc_request,
 )
-HEADER_STRUCT = struct.Struct("<IId9f")  # msg_type(u32), frame_idx(u32), time_ps(f64), box(9*f32)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
@@ -102,7 +100,13 @@ class SimulationState:
         box_flat = np.asarray(box_3x3, dtype=np.float32).reshape(9)
         soa = np.ascontiguousarray(pos.T, dtype=np.float32)
 
-        header = HEADER_STRUCT.pack(MSG_TYPE_FRAME, idx, time_ps, *box_flat.tolist())
+        header = FRAME_HEADER_STRUCT.pack(
+            MSG_TYPE_FRAME,
+            idx,
+            time_ps,
+            *box_flat.tolist(),
+        )
+
         payload = header + soa.tobytes()
         self.cache.put(idx, payload)
         return payload
