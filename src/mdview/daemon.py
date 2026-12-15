@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from mdview.host import runtime_dir
@@ -199,6 +199,11 @@ def create_app(
             }
         )
 
+    @app.get("/api/status")
+    async def get_status(token: str = Query(...)) -> JSONResponse:
+        verify_token(token)
+        return JSONResponse(state.status())
+    
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket, token: str = Query(...)) -> None:
         origin = ws.headers.get("origin")
@@ -289,22 +294,26 @@ def create_app(
             state.in_flight.pop(ws, None)
 
     if STATIC_DIR.exists():
-        assets_dir = STATIC_DIR / "assets"
-        if assets_dir.exists():
-            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+        @app.middleware("http")
+        async def security_headers(request, call_next):
+            response = await call_next(request)
 
-        @app.get("/")
-        async def index() -> FileResponse:
-            resp = FileResponse(STATIC_DIR / "index.html")
             if offline:
-                resp.headers["Content-Security-Policy"] = (
+                response.headers["Content-Security-Policy"] = (
                     "default-src 'self'; "
                     f"connect-src 'self' ws://127.0.0.1:{port}; "
                     "img-src 'self' data: blob:; "
                     "style-src 'self' 'unsafe-inline'; "
                     "script-src 'self';"
                 )
-            return resp
+
+            return response
+
+        app.mount(
+            "/",
+            StaticFiles(directory=STATIC_DIR, html=True),
+            name="static",
+        )
 
     return app
 

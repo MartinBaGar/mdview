@@ -1,23 +1,57 @@
-// Browser entry point. The build stages this beside the upstream ES module.
+async function mountMdview(plugin) {
+  // Load separately: a broken optional extension must not prevent viewing.
+  const { createMdviewPlugin } = await import("./extension/plugin.js");
+  const extension = createMdviewPlugin();
+  const unmount = await plugin.extensions.mount(extension);
+  const status = () => plugin.commands.run("mdview.status", {});
+
+  extension.connection.configureFromLocation();
+  if (extension.connection.baseUrl) {
+    try {
+      await extension.connection.refresh();
+    } catch (error) {
+      console.warn("[mdview] Daemon connection unavailable", error);
+    }
+  }
+  try {
+    const result = await status();
+    window.mdview = {
+      status,
+      connection: extension.connection,
+      async unmount() {
+        await unmount();
+        delete window.mdview;
+      },
+    };
+    console.info("[mdview] Extension ready", result.value);
+  } catch (error) {
+    await unmount();
+    throw error;
+  }
+}
+
 async function start() {
-  const root = document.getElementById("app");
-  if (!root) throw new Error("Missing #app container");
+  let app;
+  try {
+    const root = document.getElementById("app");
+    if (!root) throw new Error("Missing #app container");
+    const { composeApp } = await import("./struct-viewer.js");
+    // Never pass mdview connection parameters to the native URL loader.
+    app = await composeApp(root, "");
+    window.molstar = { plugin: app.plugin, viewer: app.viewer };
+  } finally {
+    document.dispatchEvent(new Event("struct-viewer:ready"));
+  }
 
-  const { composeApp } = await import("./struct-viewer.js");
-  // Start with a local, empty scene. Do not forward arbitrary query parameters
-  // (especially a future mdview connection token) to the viewer URL loader.
-  const { plugin, viewer, loaded } = await composeApp(root, "");
-
-  // Same developer-console access as the upstream application.
-  window.molstar = { plugin, viewer };
-  document.dispatchEvent(new Event("struct-viewer:ready"));
-
-  console.info("[mdview] Struct* initialized", {
-    commands: typeof plugin.commands?.run === "function",
-    runtimeMount: typeof plugin.extensions?.mount === "function",
-  });
-
-  await loaded;
+  await app.loaded;
+  try {
+    await mountMdview(app.plugin);
+  } catch (error) {
+    console.error(
+      "[mdview] Extension unavailable; native viewer still active.",
+      error,
+    );
+  }
 }
 
 start().catch((error) => {
