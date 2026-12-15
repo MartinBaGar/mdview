@@ -19,8 +19,8 @@ pip = "*"
 mdview = { path = ".", editable = true }
 
 [tasks]
-build-ui = { cmd = "npm ci && npm run build", cwd = "frontend" }
-dev-ui = { cmd = "npm run dev", cwd = "frontend" }
+build-ui = "node frontend/build.mjs"
+dev-ui = { cmd = "python -m http.server 5173 --bind 127.0.0.1 --directory frontend/dist", depends-on = ["build-ui"] }
 mdview = "mdview"
 test = "python -m unittest discover -s src/mdview/tests -v"
 struct-install = { cmd = "npx --yes pnpm@12.15.0 install --frozen-lockfile", cwd = "upstream/molstar" }

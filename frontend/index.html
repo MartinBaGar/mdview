@@ -1,24 +1,43 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>mdview</title>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>mdview — Struct*</title>
+    <link rel="icon" href="./images/favicon.svg" type="image/svg+xml" />
     <style>
       html,
-      body,
-      #app {
-        margin: 0;
-        padding: 0;
-        width: 100%;
+      body {
         height: 100%;
+        margin: 0;
         overflow: hidden;
-        background: #111317;
+      }
+      html {
+        background: #f1efea;
+      }
+      @media (prefers-color-scheme: dark) {
+        html {
+          background: #121419;
+        }
+      }
+      #app {
+        position: absolute;
+        inset: 0;
+      }
+      [role="alert"].startup-error,
+      body > pre[role="alert"] {
+        position: fixed;
+        inset: 1rem 1rem auto;
+        z-index: 9999;
+        padding: 1rem;
+        white-space: pre-wrap;
+        background: #321818;
+        color: white;
       }
     </style>
   </head>
   <body>
     <div id="app"></div>
-    <script type="module" src="/src/main.ts"></script>
+    <script type="module" src="./main.js"></script>
   </body>
 </html>
