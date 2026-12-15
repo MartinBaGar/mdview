@@ -12,7 +12,7 @@ mdanalysis = ">=2.7.0"
 fastapi = ">=0.115.0"
 uvicorn = ">=0.32.0"
 websockets = ">=13.0"
-nodejs = ">=20.0.0"
+nodejs = ">=24,<25"
 pip = "*"
 
 [pypi-dependencies]
@@ -23,3 +23,6 @@ build-ui = { cmd = "npm ci && npm run build", cwd = "frontend" }
 dev-ui = { cmd = "npm run dev", cwd = "frontend" }
 mdview = "mdview"
 test = "python -m unittest discover -s src/mdview/tests -v"
+struct-install = { cmd = "npx --yes pnpm@12.15.0 install --frozen-lockfile", cwd = "upstream/molstar" }
+struct-build = { cmd = "npx --yes pnpm@12.15.0 --filter @molstar/struct-viewer-app run build", cwd = "upstream/molstar" }
+struct-dev = { cmd = "npx --yes pnpm@12.15.0 --filter @molstar/struct-viewer-app run dev", cwd = "upstream/molstar" }
