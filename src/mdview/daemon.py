@@ -7,26 +7,29 @@ import os
 import secrets
 import socket
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from mdview.host import runtime_dir
 from mdview.sources import StructureSource, open_structure_source
-
 from mdview.protocol import (
     FRAME_HEADER_STRUCT,
+    MAX_ATTACH_BYTES,
     MSG_TYPE_FRAME,
     ProtocolError,
     validate_fps,
     validate_frame_index,
     validate_rpc_request,
 )
+
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
@@ -57,6 +60,15 @@ class FrameCache:
         self._store.clear()
         self._current_bytes = 0
 
+
+@dataclass
+class AttachedSource:
+    source_id: str
+    filename: str
+    path: Path
+    source: StructureSource
+
+
 class SimulationState:
     def __init__(self) -> None:
         self.source: StructureSource | None = None
@@ -68,6 +80,8 @@ class SimulationState:
         self.clients: set[WebSocket] = set()
         self.in_flight: dict[WebSocket, int] = {}
         self.lock = asyncio.Lock()
+        self.attachments: OrderedDict[str, AttachedSource] = OrderedDict()
+        self.attachment_dir: Path | None = None
 
     def load(
         self,
@@ -76,13 +90,92 @@ class SimulationState:
         selection: str = "all",
         backend: str = "auto",
     ) -> dict[str, Any]:
-        src = open_structure_source(top_path, traj_path=traj_path, selection=selection, backend=backend)
+        src = open_structure_source(
+            top_path,
+            traj_path=traj_path,
+            selection=selection,
+            backend=backend,
+        )
         self.source = src
         self.current_frame = 0
         self.playing = False
         self.cache.clear()
         self.topology_cif = src.to_mmcif()
         return self.status()
+
+    def attach_mmcif(self, filename: str, data: bytes) -> dict[str, Any]:
+        if not data:
+            raise ValueError("The attached mmCIF document is empty")
+        if len(data) > MAX_ATTACH_BYTES:
+            raise ValueError(
+                f"The attached document exceeds {MAX_ATTACH_BYTES} bytes"
+            )
+
+        safe_name = Path(filename or "attached.mmcif").name
+        if not safe_name or safe_name in {".", ".."}:
+            safe_name = "attached.mmcif"
+        if not safe_name.lower().endswith((".cif", ".mmcif")):
+            safe_name = f"{safe_name}.mmcif"
+
+        if self.attachment_dir is None:
+            self.attachment_dir = (
+                runtime_dir() / f"mdview-attachments-{os.getpid()}"
+            )
+            self.attachment_dir.mkdir(
+                mode=0o700,
+                parents=True,
+                exist_ok=True,
+            )
+
+        source_id = f"attach-{secrets.token_hex(8)}"
+        path = self.attachment_dir / f"{source_id}.mmcif"
+        path.write_bytes(data)
+
+        try:
+            source = open_structure_source(
+                str(path),
+                selection="all",
+                backend="mda",
+            )
+            source.title = safe_name
+        except Exception as exc:
+            path.unlink(missing_ok=True)
+            raise ValueError(f"Could not parse attached mmCIF: {exc}") from exc
+
+        attached = AttachedSource(
+            source_id=source_id,
+            filename=safe_name,
+            path=path,
+            source=source,
+        )
+        self.attachments[source_id] = attached
+        return self._attachment_status(attached)
+
+    @staticmethod
+    def _attachment_status(attached: AttachedSource) -> dict[str, Any]:
+        source = attached.source
+        return {
+            "source_id": attached.source_id,
+            "filename": attached.filename,
+            "title": source.title,
+            "n_atoms": source.n_atoms,
+            "n_frames": source.n_frames,
+            "n_bonds": source.n_bonds,
+            "current_frame": 0,
+            "selection": source.selection,
+        }
+
+    def close_attachments(self) -> None:
+        self.attachments.clear()
+        if self.attachment_dir is None:
+            return
+
+        with contextlib.suppress(OSError):
+            for path in self.attachment_dir.glob("*"):
+                path.unlink()
+        with contextlib.suppress(OSError):
+            self.attachment_dir.rmdir()
+        self.attachment_dir = None
 
     def pack_frame(self, frame_idx: int) -> bytes:
         if self.source is None:
@@ -99,7 +192,6 @@ class SimulationState:
 
         box_flat = np.asarray(box_3x3, dtype=np.float32).reshape(9)
         soa = np.ascontiguousarray(pos.T, dtype=np.float32)
-
         header = FRAME_HEADER_STRUCT.pack(
             MSG_TYPE_FRAME,
             idx,
@@ -112,10 +204,23 @@ class SimulationState:
         return payload
 
     def status(self) -> dict[str, Any]:
+        attachments = [
+            self._attachment_status(item)
+            for item in self.attachments.values()
+        ]
+
         if self.source is None:
-            return {"loaded": False}
+            if not attachments:
+                return {"loaded": False}
+            return {
+                "loaded": False,
+                "managed_sources": len(attachments),
+                "attachments": attachments,
+            }
+
         return {
             "loaded": True,
+            "managed_sources": 1 + len(attachments),
             "title": self.source.title,
             "n_atoms": self.source.n_atoms,
             "n_frames": self.source.n_frames,
@@ -126,6 +231,7 @@ class SimulationState:
             "selection": self.source.selection,
             "unwrap": self.source.unwrap,
             "align": self.source.align_selection,
+            "attachments": attachments,
         }
 
     async def broadcast_frame(self, frame_idx: int, force: bool = False) -> None:
@@ -144,6 +250,7 @@ class SimulationState:
                 self.in_flight[ws] = pending + 1
             except Exception:
                 stale.append(ws)
+
         for ws in stale:
             self.clients.discard(ws)
             self.in_flight.pop(ws, None)
@@ -156,10 +263,11 @@ class SimulationState:
                 await ws.send_text(text)
             except Exception:
                 stale.append(ws)
+
         for ws in stale:
             self.clients.discard(ws)
             self.in_flight.pop(ws, None)
-            
+
     async def close_clients(self) -> None:
         clients = list(self.clients)
         self.clients.clear()
@@ -203,9 +311,42 @@ def create_app(
     async def get_status(token: str = Query(...)) -> JSONResponse:
         verify_token(token)
         return JSONResponse(state.status())
-    
+
+    @app.post("/api/attach")
+    async def attach_structure(
+        request: Request,
+        token: str = Query(...),
+        filename: str | None = Header(
+            default=None,
+            alias="X-Mdview-Filename",
+        ),
+    ) -> JSONResponse:
+        verify_token(token)
+
+        origin = request.headers.get("origin")
+        if origin is not None and origin != expected_origin:
+            raise HTTPException(
+                status_code=403,
+                detail="Origin is not allowed",
+            )
+
+        data = await request.body()
+        try:
+            result = await asyncio.to_thread(
+                state.attach_mmcif,
+                filename or "attached.mmcif",
+                data,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return JSONResponse({"ok": True, "result": result})
+
     @app.websocket("/ws")
-    async def websocket_endpoint(ws: WebSocket, token: str = Query(...)) -> None:
+    async def websocket_endpoint(
+        ws: WebSocket,
+        token: str = Query(...),
+    ) -> None:
         origin = ws.headers.get("origin")
         if origin != expected_origin:
             await ws.close(code=1008)
@@ -227,21 +368,24 @@ def create_app(
                     )
                 else:
                     payload = None
-                    
+
             if payload is not None:
                 await ws.send_bytes(payload)
                 state.in_flight[ws] = 1
-                 
+
             while True:
                 raw = await ws.receive_text()
                 msg = json.loads(raw)
                 mtype = msg.get("type")
+
                 if mtype == "ack":
-                    state.in_flight[ws] = max(0, state.in_flight.get(ws, 1) - 1)
+                    state.in_flight[ws] = max(
+                        0,
+                        state.in_flight.get(ws, 1) - 1,
+                    )
                 elif mtype == "seek":
                     if state.source is None:
                         continue
-
                     try:
                         frame_idx = validate_frame_index(
                             msg.get("frame_idx"),
@@ -255,15 +399,19 @@ def create_app(
                             }
                         )
                         continue
-                        
+
                     state.playing = False
                     state.in_flight[ws] = 0
                     await state.broadcast_frame(frame_idx, force=True)
-                    await state.broadcast_json({"type": "state", "playing": False})
-                    
+                    await state.broadcast_json(
+                        {"type": "state", "playing": False}
+                    )
                 elif mtype == "play":
                     try:
-                        state.fps = validate_fps(msg.get("fps"), state.fps)
+                        state.fps = validate_fps(
+                            msg.get("fps"),
+                            state.fps,
+                        )
                     except ProtocolError:
                         await ws.send_json(
                             {
@@ -272,7 +420,7 @@ def create_app(
                             }
                         )
                         continue
-                    
+
                     state.playing = True
                     await state.broadcast_json(
                         {
@@ -281,10 +429,11 @@ def create_app(
                             "fps": state.fps,
                         }
                     )
-                    
                 elif mtype == "pause":
                     state.playing = False
-                    await state.broadcast_json({"type": "state", "playing": False})
+                    await state.broadcast_json(
+                        {"type": "state", "playing": False}
+                    )
         except WebSocketDisconnect:
             return
         except Exception as exc:
@@ -297,7 +446,6 @@ def create_app(
         @app.middleware("http")
         async def security_headers(request, call_next):
             response = await call_next(request)
-
             if offline:
                 response.headers["Content-Security-Policy"] = (
                     "default-src 'self'; "
@@ -306,7 +454,6 @@ def create_app(
                     "style-src 'self' 'unsafe-inline'; "
                     "script-src 'self';"
                 )
-
             return response
 
         app.mount(
@@ -319,7 +466,9 @@ def create_app(
 
 
 async def handle_rpc_command(
-    state: SimulationState, cmd: dict[str, Any], stop_event: asyncio.Event
+    state: SimulationState,
+    cmd: dict[str, Any],
+    stop_event: asyncio.Event,
 ) -> dict[str, Any]:
     try:
         method, params = validate_rpc_request(cmd)
@@ -328,10 +477,10 @@ async def handle_rpc_command(
 
     if method == "ping":
         return {"ok": True, "pid": os.getpid()}
-    
+
     if method == "status":
         return {"ok": True, "result": state.status()}
-    
+
     if method == "load":
         info = state.load(
             top_path=params["top"],
@@ -341,20 +490,23 @@ async def handle_rpc_command(
         )
         await state.broadcast_json({"type": "reload"})
         return {"ok": True, "result": info}
-    
+
     if method == "pbc":
         if state.source is None:
             return {"ok": False, "error": "No structure loaded"}
         mode = str(params.get("mode", "unwrap")).lower()
         if mode not in ("unwrap", "off"):
-            return {"ok": False, "error": f"Invalid pbc mode: {mode} (use 'unwrap' or 'off')"}
+            return {
+                "ok": False,
+                "error": f"Invalid pbc mode: {mode} (use 'unwrap' or 'off')",
+            }
         async with state.lock:
             state.source.set_unwrap(mode == "unwrap")
             state.cache.clear()
         await state.broadcast_json({"type": "clear_cache"})
         await state.broadcast_frame(state.current_frame, force=True)
         return {"ok": True, "result": state.status()}
-    
+
     if method == "align":
         if state.source is None:
             return {"ok": False, "error": "No structure loaded"}
@@ -365,17 +517,15 @@ async def handle_rpc_command(
         await state.broadcast_json({"type": "clear_cache"})
         await state.broadcast_frame(state.current_frame, force=True)
         return {"ok": True, "result": state.status()}
-    
+
     if method == "frame":
         if state.source is None:
             return {"ok": False, "error": "No structure loaded"}
-        
         state.playing = False
         idx = validate_frame_index(
             params.get("frame_idx"),
             state.source.n_frames,
         )
-
         await state.broadcast_frame(idx, force=True)
         await state.broadcast_json({"type": "state", "playing": False})
         return {"ok": True, "result": state.status()}
@@ -385,14 +535,14 @@ async def handle_rpc_command(
             fps = validate_fps(params.get("fps"), state.fps)
         except ProtocolError as exc:
             return {"ok": False, "error": str(exc)}
-        
+
         state.fps = fps
         state.playing = True
         await state.broadcast_json(
             {
                 "type": "state",
                 "playing": True,
-            "fps": state.fps,
+                "fps": state.fps,
             }
         )
         return {"ok": True, "result": state.status()}
@@ -401,6 +551,7 @@ async def handle_rpc_command(
         state.playing = False
         await state.broadcast_json({"type": "state", "playing": False})
         return {"ok": True, "result": state.status()}
+
     if method == "quit":
         stop_event.set()
         return {"ok": True}
@@ -409,12 +560,17 @@ async def handle_rpc_command(
 
 
 async def run_unix_rpc_server(
-    sock_path: Path, state: SimulationState, stop_event: asyncio.Event
+    sock_path: Path,
+    state: SimulationState,
+    stop_event: asyncio.Event,
 ) -> asyncio.AbstractServer:
     if sock_path.exists():
         sock_path.unlink()
 
-    async def client_cb(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def client_cb(
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
         try:
             line = await reader.readline()
             if not line:
@@ -431,15 +587,25 @@ async def run_unix_rpc_server(
             writer.close()
             await writer.wait_closed()
 
-    server = await asyncio.start_unix_server(client_cb, path=str(sock_path))
+    server = await asyncio.start_unix_server(
+        client_cb,
+        path=str(sock_path),
+    )
     os.chmod(sock_path, 0o600)
     return server
 
 
-async def playback_loop(state: SimulationState, stop_event: asyncio.Event) -> None:
+async def playback_loop(
+    state: SimulationState,
+    stop_event: asyncio.Event,
+) -> None:
     while not stop_event.is_set():
         try:
-            if state.playing and state.source is not None and state.source.n_frames > 1:
+            if (
+                state.playing
+                and state.source is not None
+                and state.source.n_frames > 1
+            ):
                 n_frames = state.source.n_frames
                 next_idx = (state.current_frame + 1) % n_frames
                 await state.broadcast_frame(next_idx, force=False)
@@ -450,6 +616,7 @@ async def playback_loop(state: SimulationState, stop_event: asyncio.Event) -> No
             print(f"[mdview] playback error: {exc}", flush=True)
             state.playing = False
             await asyncio.sleep(0.1)
+
 
 async def run_daemon(
     top_path: str,
@@ -470,8 +637,7 @@ async def run_daemon(
         selection=selection,
         backend=backend,
     )
-    
-    # Bind ephemeral loopback port before constructing FastAPI routes
+
     tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     tcp_sock.bind(("127.0.0.1", 0))
     tcp_sock.listen(128)
@@ -510,6 +676,7 @@ async def run_daemon(
         with contextlib.suppress(asyncio.CancelledError):
             await play_task
         await state.close_clients()
+        state.close_attachments()
         rpc_server.close()
         await rpc_server.wait_closed()
         await http_task

@@ -4,6 +4,7 @@ import math
 import struct
 from typing import Any, Mapping
 
+MAX_ATTACH_BYTES = 512 * 1024 * 1024
 MSG_TYPE_FRAME = 1
 
 FRAME_HEADER_STRUCT = struct.Struct("<IId9f")

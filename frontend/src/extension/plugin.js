@@ -1,6 +1,6 @@
 import { MdviewConnection } from "./connection.js";
 
-export function createMdviewPlugin() {
+export function createMdviewPlugin(hostPlugin) {
   const connection = new MdviewConnection();
 
   return {
@@ -16,11 +16,9 @@ export function createMdviewPlugin() {
           category: "mdview",
           effect: "read",
           async run() {
-            const data = connection.status();
-
             return {
               changed: false,
-              data,
+              data: connection.status(),
             };
           },
         },
@@ -34,6 +32,32 @@ export function createMdviewPlugin() {
             return {
               changed: true,
               data: connection.status(),
+            };
+          },
+        },
+        {
+          id: "mdview.attach-current",
+          title: "Attach current structure to Python",
+          category: "mdview",
+          effect: "output",
+          async run() {
+            const exported = await hostPlugin.commands.run("export.models", {
+              format: "mmcif",
+              selection: false,
+            });
+
+            if (!exported.ok) {
+              throw new Error(
+                exported.message || "Could not export the current structure",
+              );
+            }
+
+            const attached = await connection.attachCurrent(exported.value);
+
+            return {
+              changed: false,
+              data: attached,
+              message: `Attached ${attached.filename || "current structure"}`,
             };
           },
         },

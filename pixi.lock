@@ -3914,7 +3914,7 @@ packages:
   name: mdview
   requires_dist:
   - numpy>=1.26
-  - mdanalysis>=2.7.0
+  - mdanalysis>=2.11.0
   - fastapi>=0.115.0
   - uvicorn[standard]>=0.32.0
   - websockets>=13.0
